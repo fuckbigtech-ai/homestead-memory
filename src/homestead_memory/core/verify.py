@@ -454,7 +454,8 @@ def _dead_link_checks(vroot: Path, findings: list[Finding]) -> list[Finding]:
         r = subprocess.run(
             ["git", "-C", str(vroot), "-c", "core.quotepath=false",
              "log", "--diff-filter=D", "--name-only", "--pretty=format:"],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60,
         )
     except (OSError, subprocess.SubprocessError):
         return [Finding("warn", "dead_link_unchecked", "(vault)",
@@ -500,7 +501,7 @@ _UNSET = object()
 
 def _load_citations(vroot: Path) -> dict | None:
     try:
-        data = json.loads((vroot / ".hsm" / "citations.json").read_text())
+        data = json.loads((vroot / ".hsm" / "citations.json").read_text(encoding="utf-8"))
     except Exception:
         return None
     return data if isinstance(data, dict) else None

@@ -18,7 +18,7 @@ from homestead_memory.core import index, remember, vault as vaultlib, verify
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(root), *args],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
 
 
@@ -80,6 +80,7 @@ def test_dead_link_checks_batches_into_single_git_call_and_handles_root_nested_u
         nonlocal git_calls
         if cmd and cmd[0] == "git":
             git_calls += 1
+            assert kw.get("encoding") == "utf-8"
         return real_run(cmd, *a, **kw)
 
     monkeypatch.setattr(subprocess, "run", counting_run)
@@ -332,7 +333,10 @@ def test_import_index_does_not_spawn_qmd():
         "import homestead_memory.sdk\n"
         "assert idx._QMD is idx._QMD_UNSET\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
     assert proc.returncode == 0, proc.stderr
 
 

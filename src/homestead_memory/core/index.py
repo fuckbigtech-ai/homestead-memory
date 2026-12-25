@@ -375,10 +375,11 @@ def _rg_prefilter(terms: set[str], vault: Path) -> list[tuple[Path, Path]] | Non
     if rc not in (0, 1):
         return None
     rels: list[Path] = []
+    decode_errors = "replace" if os.name == "nt" else "surrogateescape"
     for raw in out.split(b"\0"):
         if not raw:
             continue
-        s = raw.decode("utf-8", "surrogateescape")
+        s = raw.decode("utf-8", decode_errors)
         if s.startswith("./") or s.startswith(".\\"):
             s = s[2:]
         rel = Path(s)
@@ -401,7 +402,7 @@ def _direct_scan(query: str, vault: Path, k: int) -> list[dict]:
     scored = []
     for p, rel in it:
         try:
-            txt = p.read_text(errors="replace")
+            txt = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         low = txt.lower()
