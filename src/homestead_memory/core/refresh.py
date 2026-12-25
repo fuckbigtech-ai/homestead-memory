@@ -93,11 +93,12 @@ def _run_qmd(args: list[str], timeout: float, *, state_file: Path,
              config_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
     """Run QMD with a progress heartbeat and a hard process-group timeout."""
     started = time.monotonic()
-    env = qmd_runtime.environment(qmd_bin=index._QMD)
+    qmd_bin = index._get_qmd()
+    env = qmd_runtime.environment(qmd_bin=qmd_bin)
     if config_dir is not None:
         env["QMD_CONFIG_DIR"] = str(config_dir)
     process = subprocess.Popen(
-        [index._QMD, *args], stdin=subprocess.DEVNULL,
+        [qmd_bin, *args], stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         start_new_session=(os.name != "nt"),
         env=env,
@@ -121,7 +122,7 @@ def _run_qmd(args: list[str], timeout: float, *, state_file: Path,
             raise TimeoutError(f"QMD {phase} exceeded {timeout:.0f}s")
         time.sleep(min(5.0, max(0.1, timeout - elapsed)))
     output = process.stdout.read() if process.stdout else ""
-    return subprocess.CompletedProcess([index._QMD, *args], process.returncode,
+    return subprocess.CompletedProcess([qmd_bin, *args], process.returncode,
                                        output, output)
 
 
@@ -189,7 +190,7 @@ def refresh(vault: Path | str | None = None, *, state_dir: Path | str | None = N
         _write(state_file, state, source_fingerprint=fingerprint,
                indexed_fingerprint=previous or None,
                source_fresh=fingerprint == previous)
-        doctor = qmd_runtime.doctor(index._QMD, index.collection_name(root))
+        doctor = qmd_runtime.doctor(index._get_qmd(), index.collection_name(root))
         pending = doctor.get("pending_embeddings")
         required = fingerprint != previous or doctor.get("collection_present") is not True \
             or not isinstance(pending, int) or pending != 0
@@ -236,12 +237,13 @@ def refresh(vault: Path | str | None = None, *, state_dir: Path | str | None = N
                 _require_qmd(embed, "embed")
             finally:
                 marker.unlink(missing_ok=True)
-                if was_running and index._QMD:
-                    qmd_runtime.start(index._QMD)
+                qmd_bin = index._get_qmd()
+                if was_running and qmd_bin:
+                    qmd_runtime.start(qmd_bin)
             runtime = qmd_runtime.status()
             if was_running and not runtime.get("ok"):
                 raise RuntimeError("owned QMD runtime did not restart after refresh")
-        doctor = qmd_runtime.doctor(index._QMD, index.collection_name(root))
+        doctor = qmd_runtime.doctor(index._get_qmd(), index.collection_name(root))
         pending = doctor.get("pending_embeddings")
         if not isinstance(pending, int) or pending != 0:
             raise RuntimeError(f"pending_embeddings={pending!r}")

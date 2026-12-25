@@ -163,7 +163,8 @@ def cmd_qmd(args) -> int:
     from .core import index, qmd_runtime
     action = args.action
     if action == "start":
-        report = qmd_runtime.start(index._QMD) if index._QMD else {
+        qmd_bin = index._get_qmd()
+        report = qmd_runtime.start(qmd_bin) if qmd_bin else {
             "ok": False, "reason": "qmd_not_installed"}
     elif action == "stop":
         report = qmd_runtime.stop()
@@ -171,7 +172,7 @@ def cmd_qmd(args) -> int:
         report = qmd_runtime.status()
     elif action == "doctor":
         root = vaultlib._resolve(args.path)
-        report = qmd_runtime.doctor(index._QMD, index.collection_name(root))
+        report = qmd_runtime.doctor(index._get_qmd(), index.collection_name(root))
     else:
         from .core import refresh
         report = refresh.refresh(args.path)

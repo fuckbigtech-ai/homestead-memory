@@ -17,6 +17,7 @@ the LongMemEval harness first; this is their production home.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -59,7 +60,24 @@ def _find_qmd() -> str | None:
     return None
 
 
-_QMD = _find_qmd()
+_QMD_UNSET = object()
+_QMD: str | None | object = _QMD_UNSET
+
+
+@functools.lru_cache(maxsize=1)
+def _find_qmd_cached() -> str | None:
+    return _find_qmd()
+
+
+def _get_qmd() -> str | None:
+    """Lazily locate a compatible qmd binary; honors direct overrides of `_QMD`."""
+    if _QMD is not _QMD_UNSET:
+        return _QMD  # type: ignore[return-value]
+    return _find_qmd_cached()
+
+
+_get_qmd.cache_clear = _find_qmd_cached.cache_clear  # type: ignore[attr-defined]
+
 _WORD = re.compile(r"[a-z0-9]{3,}")
 _DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _KNOWN_TYPES = {"temporal-reasoning", "knowledge-update", "multi-session", "default"}
@@ -67,7 +85,7 @@ _RETRIEVAL_MODES = {"fast", "balanced", "quality"}
 
 
 def qmd_available() -> bool:
-    return qmd_runtime.compatible(_QMD)
+    return qmd_runtime.compatible(_get_qmd())
 
 
 def collection_name(vault: Path) -> str:
@@ -92,9 +110,10 @@ def _vault_content_hash(vault: Path) -> str:
 
 
 def _qmd(*args: str, timeout: int = 900) -> subprocess.CompletedProcess:
-    return subprocess.run([_QMD, *args], capture_output=True, text=True,
+    qmd_bin = _get_qmd()
+    return subprocess.run([qmd_bin, *args], capture_output=True, text=True,
                           timeout=timeout, stdin=subprocess.DEVNULL,
-                          env=qmd_runtime.environment(qmd_bin=_QMD))
+                          env=qmd_runtime.environment(qmd_bin=qmd_bin))
 
 
 def _collection_exists(name: str) -> bool:
@@ -133,7 +152,7 @@ def ingest(vault: Path | str | None = None) -> dict:
     finally:
         marker.unlink(missing_ok=True)
         if was_running:
-            qmd_runtime.start(_QMD)
+            qmd_runtime.start(_get_qmd())
     if emb.returncode == 0:                # record the content hash ONLY on a clean embed, so
         try:                              # a failed/stale index doesn't suppress index_drift
             state = v / ".hsm"
@@ -300,12 +319,92 @@ def search(query: str, vault: Path | str | None = None, k: int = 5,
     return search_report(query, vault, k, retrieval_mode)["hits"]
 
 
+def _walk_order_key(rel: Path) -> tuple[tuple[int, str], ...]:
+    """Deterministic key matching `vaultlib.iter_notes` (os.walk sorted preorder)."""
+    parts = rel.parts
+    return tuple((1, p) for p in parts[:-1]) + ((0, parts[-1]),)
+
+
+def _rg_prefilter(terms: set[str], vault: Path) -> list[tuple[Path, Path]] | None:
+    """Use ripgrep (`rg`) to prefilter candidate notes containing any query term.
+
+    Returns a sorted list of (path, rel) pairs matching `vaultlib.iter_notes`
+    exclusions and walk order, or None when `rg` is unavailable or fails (caller
+    falls back to the pure-Python scan).
+    """
+    if len(terms) > 256:
+        return None
+    rg = shutil.which("rg")
+    if not rg:
+        return None
+    if not vault.is_dir():
+        return []
+    patterns = vaultlib.load_ignore(vault)
+    cmd = [
+        rg, "-l", "-0", "-i", "-F",
+        "--no-ignore", "--no-messages", "--text",
+        "--glob=*.md",
+    ]
+    for d in sorted(vaultlib.EXCLUDE_DIR_PARTS):
+        cmd.append(f"--glob=!{d}/**")
+        cmd.append(f"--glob=!**/{d}/**")
+    for pat in patterns:
+        if pat.endswith("/"):
+            dp = pat.rstrip("/")
+            if dp:
+                cmd.append(f"--glob=!{dp}/**")
+    for term in sorted(terms):
+        cmd.extend(["-e", term])
+    cmd.append(".")
+    try:
+        with subprocess.Popen(
+            cmd, cwd=str(vault),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as proc:
+            try:
+                out, _ = proc.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return None
+            rc = proc.returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if rc not in (0, 1):
+        return None
+    rels: list[Path] = []
+    decode_errors = "replace" if os.name == "nt" else "surrogateescape"
+    for raw in out.split(b"\0"):
+        if not raw:
+            continue
+        s = raw.decode("utf-8", decode_errors)
+        if s.startswith("./") or s.startswith(".\\"):
+            s = s[2:]
+        rel = Path(s)
+        if vaultlib.is_excluded(rel):
+            continue
+        if patterns and vaultlib._ignored(rel.as_posix(), patterns):
+            continue
+        rels.append(rel)
+    rels.sort(key=_walk_order_key)
+    return [(vault / rel, rel) for rel in rels]
+
+
 def _direct_scan(query: str, vault: Path, k: int) -> list[dict]:
     """Dependency-free fallback: keyword-overlap ranking over the markdown."""
     terms = {w for w in _WORD.findall(query.lower())}
+    if not terms:
+        return []
+    candidates = _rg_prefilter(terms, vault)
+    it = candidates if candidates is not None else vaultlib.iter_notes(vault)
     scored = []
-    for p, rel in vaultlib.iter_notes(vault):
-        txt = p.read_text(errors="replace")
+    for p, rel in it:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
         low = txt.lower()
         score = sum(low.count(t) for t in terms)
         if score:

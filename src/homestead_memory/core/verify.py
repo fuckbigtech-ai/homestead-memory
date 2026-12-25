@@ -164,7 +164,8 @@ def _stale_body(text: str, updated: str | None) -> str | None:
     return None
 
 
-def deep_checks(vault: Path | str | None = None, expect_pubkey: str | None = None) -> list[Finding]:
+def deep_checks(vault: Path | str | None = None, expect_pubkey: str | None = None,
+                *, notes: list[tuple[Path, Path]] | None = None) -> list[Finding]:
     """Extra 'full' checks (hsm verify --deep):
       1. fallback resilience — retrieval must survive the index being down (the
          direct-scan must still find a known term). "Your memory works even when
@@ -182,7 +183,8 @@ def deep_checks(vault: Path | str | None = None, expect_pubkey: str | None = Non
     from . import index
     v = vaultlib._resolve(vault)
     out: list[Finding] = []
-    notes = list(vaultlib.iter_notes(v))
+    if notes is None:
+        notes = list(vaultlib.iter_notes(v))
     out += _unretired_duplicate_checks(v, notes)
 
     if notes:
@@ -268,10 +270,17 @@ def _unretired_duplicate_checks(vroot: Path, notes) -> list[Finding]:
     Store-agnostic by design: it reads note bodies, not homestead-specific
     structure, so it works on raw imports from any memory system.
     """
+    notes_list = notes if isinstance(notes, (list, tuple)) else list(notes)
+    if len(notes_list) > _DUP_SCAN_MAX_NOTES:
+        return [Finding(
+            "warn", "duplicate_scan_skipped", ".",
+            f"{len(notes_list)} notes exceeds the {_DUP_SCAN_MAX_NOTES}-note pairwise cap; "
+            f"unretired-duplicate detection did NOT run over this vault")]
+
     from . import similarity
 
     bodies: dict[str, str] = {}
-    for path, rp in ((n[0], n[1]) for n in notes):
+    for path, rp in ((n[0], n[1]) for n in notes_list):
         try:
             text = path.read_text(errors="replace")
         except OSError:
@@ -283,12 +292,6 @@ def _unretired_duplicate_checks(vroot: Path, notes) -> list[Finding]:
         # makes the whole --json report unserializable. Only shows up on a vault
         # that actually HAS a duplicate, so the clean case passes and hides it.
         bodies[str(rp)] = body.split("## Changelog")[0]
-
-    if len(bodies) > _DUP_SCAN_MAX_NOTES:
-        return [Finding(
-            "warn", "duplicate_scan_skipped", ".",
-            f"{len(bodies)} notes exceeds the {_DUP_SCAN_MAX_NOTES}-note pairwise cap; "
-            f"unretired-duplicate detection did NOT run over this vault")]
 
     out: list[Finding] = []
     for pair in similarity.find_unretired_duplicates(bodies):
@@ -445,21 +448,40 @@ def _dead_link_checks(vroot: Path, findings: list[Finding]) -> list[Finding]:
                         f"git repository, so forward-links cannot be separated from "
                         f"deleted notes; dead pointers may be unscored")]
 
+    # ONE batched git log pass collects every deleted .md stem across repo history
+    # (both root-level and nested paths), replacing the O(N) per-target subprocess loop.
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(vroot), "-c", "core.quotepath=false",
+             "log", "--diff-filter=D", "--name-only", "--pretty=format:"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [Finding("warn", "dead_link_unchecked", "(vault)",
+                        f"{len(targets)} missing link target(s) present, but git history "
+                        f"could not be inspected, so forward-links cannot be separated from "
+                        f"deleted notes; dead pointers may be unscored")]
+
+    if r.returncode != 0:
+        if "does not have any commits yet" in (r.stderr or "").lower():
+            deleted_stems: set[str] = set()
+        else:
+            return [Finding("warn", "dead_link_unchecked", "(vault)",
+                            f"{len(targets)} missing link target(s) present, but git history "
+                            f"could not be inspected, so forward-links cannot be separated from "
+                            f"deleted notes; dead pointers may be unscored")]
+    else:
+        deleted_stems = {
+            pathlib.PurePosixPath(line).stem
+            for line in r.stdout.splitlines()
+            if line.endswith(".md")
+        }
+
     out: list[Finding] = []
-    for name, src in list(targets.items())[:200]:      # bounded: one subprocess each
-        try:
-            # BOTH pathspecs. `**/x.md` does not match a file at the repository ROOT,
-            # so a top-level deleted note went unseen. The author's own vault nests
-            # everything under Brands/, Feedback/ etc., which masked this entirely --
-            # it only surfaced against a fixture with a root-level note.
-            r = subprocess.run(
-                ["git", "-C", str(vroot), "log", "--oneline", "--diff-filter=D",
-                 "--", f"{name}.md", f"**/{name}.md"],
-                capture_output=True, text=True, timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if r.stdout.strip():
+    # Preserve the 200-target RotBench v1.5 cap for exact score/finding parity.
+    for name, src in list(targets.items())[:200]:
+        if name in deleted_stems:
             out.append(Finding("fail", "dead_link", src.note,
                                f"[[{name}]] pointed at a note that was DELETED "
                                f"(not a forward-link) - retrieval leads nowhere"))
@@ -474,19 +496,46 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
-def _direct_citation_ok(vroot: Path, rp: str, field: str | None, value: str | None, source: str) -> bool:
+_UNSET = object()
+
+
+def _load_citations(vroot: Path) -> dict | None:
+    try:
+        data = json.loads((vroot / ".hsm" / "citations.json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _direct_citation_ok(
+    vroot: Path,
+    rp: str,
+    field: str | None,
+    value: str | None,
+    source: str,
+    *,
+    citations: object = _UNSET,
+    citations_cache: dict[Path, dict | None] | None = None,
+) -> bool:
     """Validate synthetic direct-write sources through the citations sidecar."""
     if not field or value is None:
         return False
     if (Path(source).is_absolute() or "/" in source or "\\" in source
             or source.casefold().endswith(".md")):
         return False
-    try:
-        citations = json.loads((vroot / ".hsm" / "citations.json").read_text())
-    except Exception:
+    if citations is _UNSET:
+        if citations_cache is not None:
+            if vroot not in citations_cache:
+                citations_cache[vroot] = _load_citations(vroot)
+            cites_map = citations_cache[vroot]
+        else:
+            cites_map = _load_citations(vroot)
+    else:
+        cites_map = citations
+    if not isinstance(cites_map, dict):
         return False
     key = f"{Path(rp).stem}::{field.casefold()}"
-    c = citations.get(key)
+    c = cites_map.get(key)
     return bool(
         isinstance(c, dict)
         and c.get("source") == source
@@ -495,7 +544,16 @@ def _direct_citation_ok(vroot: Path, rp: str, field: str | None, value: str | No
     )
 
 
-def _check_distilled(txt: str, rp: str, vroot: Path) -> list[Finding]:
+def _check_distilled(
+    txt: str,
+    rp: str,
+    vroot: Path,
+    *,
+    vroot_res: Path | None = None,
+    source_age_cache: dict[str, int | None] | None = None,
+    citations_cache: dict[Path, dict | None] | None = None,
+    today: date | None = None,
+) -> list[Finding]:
     """distill_integrity (v1.1) — the auditable-extraction families:
       - uncited_claim         (FAIL) body bullet with no (source: …)
       - dangling_citation     (FAIL) a cited path that doesn't resolve inside the vault
@@ -505,8 +563,12 @@ def _check_distilled(txt: str, rp: str, vroot: Path) -> list[Finding]:
     """
     out: list[Finding] = []
     body = txt.split("---", 2)[-1]
-    today = date.today()
-    vroot_res = vroot.resolve()
+    if today is None:
+        today = date.today()
+    if vroot_res is None:
+        vroot_res = vroot.resolve()
+    if source_age_cache is None:
+        source_age_cache = {}
     in_changelog = False
     current: dict[str, str] = {}          # field -> current value from the body bullets
     changelog_lines: list[str] = []
@@ -541,27 +603,32 @@ def _check_distilled(txt: str, rp: str, vroot: Path) -> list[Finding]:
             # citation must be a RELATIVE .md path that resolves INSIDE the vault —
             # absolute paths and ../ traversal are rot even if the file exists.
             if Path(c).is_absolute() or not c.endswith(".md"):
-                if _direct_citation_ok(vroot, rp, bullet_field, bullet_value, c):
+                if _direct_citation_ok(vroot, rp, bullet_field, bullet_value, c,
+                                       citations_cache=citations_cache):
                     continue
                 out.append(Finding("fail", "dangling_citation", rp,
                                    f"(source: {c}) is not a relative .md path"))
                 continue
-            cand = (vroot / c)
-            try:
-                inside = cand.resolve().is_relative_to(vroot_res)
-            except (OSError, ValueError):
-                inside = False
-            if not (inside and cand.exists()):
-                out.append(Finding("fail", "dangling_citation", rp,
-                                   f"(source: {c}) does not resolve inside the vault"))
-                continue
-            # citation resolves — is the evidence itself stale?
-            src_fm = vaultlib.parse_frontmatter(cand.read_text(errors="replace"))
-            src_upd = (src_fm["fields"].get("updated") if src_fm else "") or ""
-            try:
-                age = (today - date.fromisoformat(src_upd.strip())).days
-            except ValueError:
-                age = None
+            if c in source_age_cache:
+                age = source_age_cache[c]
+            else:
+                cand = (vroot / c)
+                try:
+                    inside = cand.resolve().is_relative_to(vroot_res)
+                except (OSError, ValueError):
+                    inside = False
+                if not (inside and cand.exists()):
+                    out.append(Finding("fail", "dangling_citation", rp,
+                                       f"(source: {c}) does not resolve inside the vault"))
+                    continue
+                # citation resolves — is the evidence itself stale?
+                src_fm = vaultlib.parse_frontmatter(cand.read_text(errors="replace"))
+                src_upd = (src_fm["fields"].get("updated") if src_fm else "") or ""
+                try:
+                    age = (today - date.fromisoformat(src_upd.strip())).days
+                except ValueError:
+                    age = None
+                source_age_cache[c] = age
             if age is not None and age > _STALE_SOURCE_DAYS:
                 out.append(Finding("warn", "citation_source_stale", rp,
                                    f"(source: {c}) evidence is {age}d old (>{_STALE_SOURCE_DAYS}d)"))
@@ -612,9 +679,14 @@ def verify_vault(vault: Path | str | None = None, deep: bool = False,
                  expect_pubkey: str | None = None) -> dict:
     """Run the integrity checks over a vault. Returns a report dict. deep=True adds
     the retrieval-resilience + fixtures + freshness families."""
-    targets = vaultlib.valid_link_targets(vault)
+    vroot = vaultlib._resolve(vault)
+    vroot_res = vroot.resolve()
+    notes = list(vaultlib.iter_notes(vroot))
+    targets = {p.stem for p, _ in notes} | vaultlib.excluded_area_stems(vroot) | {"Dashboard", "MEMORY"}
     findings: list[Finding] = []
-    notes = list(vaultlib.iter_notes(vault))
+    source_age_cache: dict[str, int | None] = {}
+    citations_cache: dict[Path, dict | None] = {}
+    today = date.today()
 
     for p, rel in notes:
         rp = rel.as_posix()
@@ -656,17 +728,23 @@ def verify_vault(vault: Path | str | None = None, deep: bool = False,
         # distill_integrity — the auditable-extraction family (RotBench extension).
         # Every claim in a distilled note must carry a citation that resolves.
         if f.get("type") == "distilled" or rp.startswith("distilled/"):
-            findings += _check_distilled(txt, rp, vaultlib._resolve(vault))
+            findings += _check_distilled(
+                txt, rp, vroot,
+                vroot_res=vroot_res,
+                source_age_cache=source_age_cache,
+                citations_cache=citations_cache,
+                today=today,
+            )
 
     # Base pass, NOT deep: a broken chain or a ledger with known gaps is inadmissible,
     # and the command people run by default has to say so. See the v1.5 note above.
-    findings += _ledger_checks(vaultlib._resolve(vault), expect_pubkey=expect_pubkey)
+    findings += _ledger_checks(vroot, expect_pubkey=expect_pubkey)
 
     if deep:
-        findings += deep_checks(vault, expect_pubkey=expect_pubkey)
+        findings += deep_checks(vroot, expect_pubkey=expect_pubkey, notes=notes)
         # After the main pass, because it PROMOTES existing broken_link findings: it
         # needs the list to know which targets to ask git about.
-        findings += _dead_link_checks(vaultlib._resolve(vault), findings)
+        findings += _dead_link_checks(vroot, findings)
 
     fails = [x for x in findings if x.level == "fail"]
     warns = [x for x in findings if x.level == "warn"]
